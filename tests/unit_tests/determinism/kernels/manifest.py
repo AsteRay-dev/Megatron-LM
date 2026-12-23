@@ -144,13 +144,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="MTP KD local sum-exp/KL reductions and recomputed student gradient; no teacher gradient.",
     ),
     KernelEntry(
-        name="csa_output_rope_reconstruction",
-        sources=("megatron/core/ops/attention/csa/output_rope.py",),
-        tests=(K + "test_csa_output_rope.py",),
-        kind="triton",
-        notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions.",
-    ),
-    KernelEntry(
         name="wide_residual_shortcut_moe",
         sources=(
             "megatron/core/fusions/wide_residual_shortcut/api.py",
@@ -170,6 +163,24 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Poisoned graph replay of the forward, inference, backward, reductions and "
         "checkpoint interval replay (with MXFP8 columns); bit-exact autograd replay of every "
         "seam and of fused/native checkpoint intervals in the fusions test.",
+    ),
+    KernelEntry(
+        name="cross_layer_tensor_state",
+        sources=(
+            "megatron/core/transformer/state_boundary.py",
+            "megatron/core/transformer/stateful_module.py",
+            "megatron/core/context_parallel/shared_state.py",
+        ),
+        tests=(K + "test_shared_tensor_state.py",),
+        kind="dispatch",
+        notes="Eager/checkpoint/Torch and TE graph state replay, plus explicit CP layout/gather gradients.",
+    ),
+    KernelEntry(
+        name="csa_output_rope_reconstruction",
+        sources=("megatron/core/ops/attention/csa/output_rope.py",),
+        tests=(K + "test_csa_output_rope.py",),
+        kind="triton",
+        notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions.",
     ),
     # ---------------------------------------------------------------- fused elementwise (jit_fuser / torch.compile)
     KernelEntry(
@@ -310,6 +321,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
         ),
@@ -423,6 +435,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_fused_triton_kernels.py",
             "tests/unit_tests/fusions/test_fused_mhc_kernels.py",
+            "tests/unit_tests/transformer/test_single_pass_mhc.py",
+            "tests/unit_tests/models/test_v41_state_integration.py",
         ),
         kind="triton",
         notes="Sinkhorn / h_aggregate / h_post_bda / proj_rms_compute_h on the triton, native (torch.compile) and cuTile backends.",
@@ -1487,6 +1501,23 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- Compressed sparse attention teacher LSE
     KernelEntry(
+        name="csa2_shared_attention",
+        sources=(
+            "megatron/core/ops/attention/csa/indexer_quantization.py",
+            "megatron/core/transformer/experimental_attention_variant/csa2.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_candidates.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_indexer.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_teacher_lse.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_context_parallel.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_utils.py",
+        ),
+        tests=("tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",),
+        kind="triton",
+        notes="CPU owner-gradient and packed-capacity contracts, plus window/sink teacher GPU parity "
+        "and bit-exact replay. Full FlashMLA attention and shared-K atomic gradients remain "
+        "unqualified for deterministic mode; this draft rejects that mode.",
+    ),
+    KernelEntry(
         name="csa_teacher_lse",
         sources=(
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_teacher_lse.py",
@@ -1521,6 +1552,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_layout.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
         ),
@@ -1528,14 +1560,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Tensor-based packed layout, index sanitation and compiled KL. "
         "Numerical CP parity and strict attention/indexer replay are covered by "
         "test_dsv4_packed_cp.py; see the separate packed deterministic dispatch entry.",
-    ),
-    KernelEntry(
-        name="dsa_dispatch",
-        sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
-        kind="dispatch",
-        notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
-        "replay covers the selected GEMM, deterministic torch fallback, and chunked KPool top-k.",
     ),
     KernelEntry(
         name="dsa_triton_inference",
@@ -1598,6 +1622,22 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "windowed prefill score buffers, eager and CUDA-graph replay. In batch-invariant mode "
         "the trtllm-gen decode attention runs on enough rows that no row's keys are split "
         "across CTAs, so a decode row gives the same bits at any batch size (tested).",
+    ),
+    KernelEntry(
+        name="v41_engram_embedding",
+        sources=("megatron/core/models/engram/distributed_embedding.py",),
+        tests=("tests/unit_tests/models/test_v41_engram.py",),
+        kind="torch-op",
+        notes="Sorted repeated-row accumulation in deterministic mode; real Gloo EP lookup "
+        "and gradient parity, including uneven shards. NCCL GPU replay remains to be qualified.",
+    ),
+    KernelEntry(
+        name="dsa_dispatch",
+        sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
+        tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
+        kind="dispatch",
+        notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
+        "replay covers the selected GEMM, deterministic torch fallback, and chunked KPool top-k.",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
 if TYPE_CHECKING:
     from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
+    from megatron.core.transformer.hyper_connection import SinglePassMHCState
 
 import torch
 import torch.distributed
@@ -244,6 +245,18 @@ def get_transformer_layer_offset(
     else:
         offset = 0
     return offset
+
+
+class CrossLayerState(Protocol):
+    """Forward-local state shared by participating attention layers.
+
+    The stack transports this state; the attention implementation owns its
+    contents. Every microbatch must receive a fresh instance.
+    """
+
+    def attention_kwargs(self, layer_number: int) -> dict[str, Any]:
+        """Return the arguments understood by this state's attention implementation."""
+        ...
 
 
 class MlpInterface(LayerInterface, Protocol):
@@ -722,6 +735,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         *,
         inference_params: Optional[Any] = None,
+        cross_layer_state: CrossLayerState | None = None,
     ):
         """Run input norm and self-attention, returning the raw output before BDA."""
         # Transitional glue for hybrid mHC. It needs the attention output before the local
@@ -768,6 +782,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
+                cross_layer_state=cross_layer_state,
             ),
         )
         nvtx_range_pop(suffix="self_attention")
@@ -851,6 +866,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
         *,
         inference_params: Optional[Any] = None,
+        cross_layer_state: CrossLayerState | None = None,
+        mhc_state: SinglePassMHCState | None = None,
     ):
         """
         Perform a forward pass through the attention layer and the layernorms before and after
@@ -885,12 +902,14 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 otherwise None.
         """
         inference_context = deprecate_inference_params(inference_context, inference_params)
-        if residual_stream_recompute_context is None:
-            input_layernorm_output, residual, attn_state = self._run_input_layernorm(hidden_states)
-        else:
-            input_layernorm_output, residual, attn_state = self._run_input_layernorm(
-                hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
-            )
+        norm_kwargs = {}
+        if residual_stream_recompute_context is not None:
+            norm_kwargs["residual_stream_recompute_context"] = residual_stream_recompute_context
+        if mhc_state is not None:
+            norm_kwargs["mhc_state"] = mhc_state
+        input_layernorm_output, residual, attn_state = self._run_input_layernorm(
+            hidden_states, **norm_kwargs
+        )
 
         using_fused_tp_inference_kernel = (
             InferenceMode.is_active() and self.config.inference_fuse_tp_communication
@@ -928,6 +947,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     attention_bias=attention_bias,
                     packed_seq_params=packed_seq_params,
                     sequence_len_offset=sequence_len_offset,
+                    cross_layer_state=cross_layer_state,
                 ),
             )
         nvtx_range_pop(suffix="self_attention")
@@ -1108,8 +1128,14 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         *,
         is_mlp: bool,
         recompute_context: ResidualStreamRecomputeContext | None,
+        mhc_state: 'SinglePassMHCState | None' = None,
     ) -> tuple[Tensor, ResidualConnectionState]:
-        """Invoke a stage's reader with the caller's dtype and replay settings."""
+        """Invoke a stage's reader with the caller's dtype and replay settings.
+
+        ``mhc_state`` is consumed only by the hyper-connection override; the base
+        residual connection does not carry single-pass mHC state.
+        """
+        del mhc_state
         return apply_module(connection)(
             hidden_states,
             fp32_residual_connection=self.config.fp32_residual_connection,
@@ -1140,6 +1166,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         hidden_states,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
+        mhc_state: 'SinglePassMHCState | None' = None,
     ):
         """Run input layernorm with optional output-discarding checkpoint and
         fine-grained activation offloading.
@@ -1166,6 +1193,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 hidden_states,
                 is_mlp=False,
                 recompute_context=recompute_context,
+                mhc_state=mhc_state,
             )
 
         self.attn_norm_manager = self.off_interface(
@@ -1345,6 +1373,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     )
                 if kwargs.get("input_ids", None) is not None:
                     mlp_kwargs["input_ids"] = kwargs["input_ids"]
+                if kwargs.get("mhc_state") is not None:
+                    mlp_kwargs["mhc_state"] = kwargs["mhc_state"]
                 output = self._forward_mlp(
                     hidden_states, kwargs.get("inference_context", None), **mlp_kwargs
                 )
@@ -1375,6 +1405,16 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
             attention_bias=aux_inputs.attention_bias,
             sequence_len_offset=aux_inputs.sequence_len_offset,
+            **(
+                {"mhc_state": aux_inputs.mhc_state}
+                if aux_inputs.mhc_state is not None
+                else {}
+            ),
+            **(
+                {"cross_layer_state": aux_inputs.cross_layer_state}
+                if aux_inputs.cross_layer_state is not None
+                else {}
+            ),
         )
         # Local graphs may return only the hidden state, wrapped in a tuple.
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
@@ -1542,6 +1582,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         hidden_states,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
+        mhc_state: 'SinglePassMHCState | None' = None,
     ):
         """Run pre-MLP layernorm (with optional recompute and offload), unpack a
         tuple-output layernorm, and apply the fp32-residual cast.
@@ -1560,7 +1601,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         connection_state = ()
         if residual_connection is not None:
             hidden_states, connection_state = self._read_residual_connection(
-                residual_connection, hidden_states, is_mlp=True, recompute_context=recompute_context
+                residual_connection,
+                hidden_states,
+                is_mlp=True,
+                recompute_context=recompute_context,
+                mhc_state=mhc_state,
             )
 
         pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(
@@ -1650,6 +1695,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         packed_seq_params=None,
         input_ids: Optional[Tensor] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
+        mhc_state: SinglePassMHCState | None = None,
     ) -> Tensor | list[Tensor | None]:
         """
         Perform a forward pass through the feed-forward layer.
@@ -1673,20 +1719,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         """
         moe_reads = (
             self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
-            if residual_stream_recompute_context is None
+            if residual_stream_recompute_context is None and mhc_state is None
             else None
         )
         if moe_reads is not None:
             pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
             mlp_state = ()
             moe_reads = (router_input, shared_expert_input)
-        elif residual_stream_recompute_context is None:
-            pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-                hidden_states
-            )
         else:
+            norm_kwargs = {}
+            if residual_stream_recompute_context is not None:
+                norm_kwargs["residual_stream_recompute_context"] = residual_stream_recompute_context
+            if mhc_state is not None:
+                norm_kwargs["mhc_state"] = mhc_state
             pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-                hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
+                hidden_states, **norm_kwargs
             )
 
         pre_mlp_layernorm_output, padding_mask, input_ids, moe_unflatten_mbs = (

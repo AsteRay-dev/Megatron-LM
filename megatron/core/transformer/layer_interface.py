@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from torch import Tensor
 from torch.export import register_dataclass
@@ -85,6 +85,9 @@ class AuxInputs:
     packed_seq_params: PackedSeqParams | None = None
     packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None
     quant_context_factory: Callable[[TransformerConfig, int], AbstractContextManager] | None = None
+    cross_layer_state: Any = None
+    mhc_state: Any = None
+    forward_context: Any = None
 
 
 @experimental_api

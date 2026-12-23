@@ -14,6 +14,7 @@ from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import DSALayerConfig
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
+    CSA2LayerConfig,
     CSALayerConfig,
 )
 from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
@@ -32,6 +33,7 @@ class Symbols:
     ATTENTION = "*"
     DS_ATTENTION = "D"
     CSA = "C"  # DSv4 Compressed Sparse Attention (compress_ratio=4)
+    CSA2 = "V"  # DSv4.1 attention (SWA, Full, Reindex, or Reuse)
     HCA = "H"  # DSv4 Heavily Compressed Attention (compress_ratio=128)
     MLA = "+"
     WINDOW = "W"  # DSv4 sliding-window-only attention (compress_ratio=0)
@@ -51,6 +53,7 @@ class Symbols:
         ATTENTION: AttentionLayerConfig,
         DS_ATTENTION: DSALayerConfig,
         CSA: CSALayerConfig,
+        CSA2: CSA2LayerConfig,
         HCA: CSALayerConfig,
         MLA: MLALayerConfig,
         WINDOW: CSALayerConfig,
@@ -58,8 +61,14 @@ class Symbols:
         MOE: MoELayerConfig,
     }
     DSV4_COMPRESS_RATIO_MAP = {CSA: 4, HCA: 128, WINDOW: 0}
-    MLA_ATTENTION = {MLA, DS_ATTENTION, CSA, HCA, WINDOW}
-    ATTENTION_LAYER_CONFIGS = {AttentionLayerConfig, DSALayerConfig, CSALayerConfig, MLALayerConfig}
+    MLA_ATTENTION = {MLA, DS_ATTENTION, CSA, CSA2, HCA, WINDOW}
+    ATTENTION_LAYER_CONFIGS = {
+        AttentionLayerConfig,
+        DSALayerConfig,
+        CSALayerConfig,
+        CSA2LayerConfig,
+        MLALayerConfig,
+    }
     # Dynamic inference keeps these layers' state in the paged KV cache ...
     KV_CACHE_LAYERS = {ATTENTION, DS_ATTENTION, MLA}
     # ... and these layers' state in the per-request recurrent-state cache. MLP and MoE layers

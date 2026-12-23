@@ -28,6 +28,7 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     validate_layer_group,
     validate_segment_layers,
 )
+from megatron.core.models.hybrid.hybrid_stack_adapter import HybridStackForwardContext
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.shortcut_block import (
@@ -44,6 +45,7 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
+    SinglePassMHCState,
     learned_output_contract,
 )
 from megatron.core.transformer.layer_interface import (
@@ -62,6 +64,7 @@ from megatron.core.transformer.residual_recompute import (
     finalize_recompute_block,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
@@ -88,6 +91,8 @@ class HybridStackSubmodules:
     kda_layer: ModuleSpec | type | None = None
     attention_layer: ModuleSpec | type | None = None
     dsa_layer: ModuleSpec | type | None = None
+    csa2_layer: ModuleSpec | type | None = None
+    forward_adapter: type | None = None
     csa_layer: ModuleSpec | type | None = None
     csa_qk_layernorm_layer: ModuleSpec | type | None = None
     mla_layer: ModuleSpec | type | None = None
@@ -236,6 +241,19 @@ class HybridStack(MegatronModule, LayerInterface):
 
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
+        self.forward_adapter = (
+            submodules.forward_adapter(
+                config,
+                layer_type_list=get_layer_type_list_from_layer_config_list(layer_config_list),
+                pp_layer_offset=pp_layer_offset,
+                pre_process=pre_process,
+                post_process=post_process,
+                is_mtp_layer=is_mtp_layer,
+                pg_collection=pg_collection,
+            )
+            if submodules.forward_adapter is not None
+            else None
+        )
         self.layer_config_list = layer_config_list
         self.schedule_group_sizes = schedule_group_sizes
         self._has_custom_layers = any(layer_type is not None for layer_type in custom_layer_types)
@@ -306,6 +324,19 @@ class HybridStack(MegatronModule, LayerInterface):
                     self._assert_submodule_configured(submodules, "dsa_layer")
                     layer = build_module(
                         submodules.dsa_layer,
+                        config=layer_config,
+                        layer_number=layer_number,
+                        pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
+                        add_layer_offset=False,
+                        pp_layer_offset=pp_layer_offset,
+                        name=(name + f".layers.{i}") if name is not None else None,
+                    )
+                elif type(layer_config) is layer_utils.CSA2LayerConfig:
+                    if submodules.csa2_layer is None or self.forward_adapter is None:
+                        raise ValueError("CSA2 requires an explicit layer spec and state adapter")
+                    layer = build_module(
+                        submodules.csa2_layer,
                         config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
@@ -455,7 +486,12 @@ class HybridStack(MegatronModule, LayerInterface):
                 eps=self.config.layernorm_epsilon,
             )
 
-        if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
+        if (
+            self.config.enable_mhc_connections
+            and not self.config.mhc_single_pass
+            and self.post_process
+            and not self.is_mtp_layer
+        ):
             hc_mult = self.config.mhc_num_residual_streams
             hc_dim = self.config.hidden_size * hc_mult
             if self.config.mhc_learned_output_contract:
@@ -659,6 +695,7 @@ class HybridStack(MegatronModule, LayerInterface):
         hidden_states: Tensor,
         inputs: AuxInputs,
         mhc_manager: CheckpointWithoutOutputManager | None = None,
+        forward_context: HybridStackForwardContext | None = None,
     ) -> Tensor:
         """Apply the same precision and residual policy in eager execution and checkpoint replay."""
         layer = self.layers[index]
@@ -673,6 +710,52 @@ class HybridStack(MegatronModule, LayerInterface):
         with quant:
             if physical_idx in self._direct_custom_layers:
                 output = layer_utils.invoke_custom_layer(layer, hidden_states, inputs)
+            elif self.forward_adapter is not None and isinstance(
+                layer, (TransformerLayer, HyperConnectionHybridLayer)
+            ):
+                layer_inputs = self._prepare_layer_inputs(
+                    physical_idx, inputs, mhc_manager, is_shortcut=False
+                )
+                layer_kwargs = dict(
+                    attention_mask=layer_inputs.attention_mask,
+                    inference_context=layer_inputs.inference_context,
+                    rotary_pos_emb=layer_inputs.rotary.pos_emb,
+                    sequence_len_offset=layer_inputs.sequence_len_offset,
+                    packed_seq_params=layer_inputs.packed_seq_params,
+                    padding_mask=layer_inputs.padding_mask,
+                )
+                if layer_inputs.packed_sequence_cp_metadata is not None:
+                    layer_kwargs["packed_sequence_cp_metadata"] = (
+                        layer_inputs.packed_sequence_cp_metadata
+                    )
+                if layer_inputs.recompute.residual_stream_context is not None:
+                    if isinstance(layer, HyperConnectionHybridLayer):
+                        raise TypeError(
+                            "'residual_stream' recomputation cannot be applied to "
+                            "HyperConnectionHybridLayer. Wide residuals replay "
+                            "connection reads, connected norms, and writes "
+                            "through ResidualStreamRecomputeContext, while mHC "
+                            "uses its own mhc_recompute_manager. For mHC, select "
+                            "'mhc' in recompute_modules and configure "
+                            "mhc_recompute_layer_num instead."
+                        )
+                    layer_kwargs["residual_stream_recompute_context"] = (
+                        layer_inputs.recompute.residual_stream_context
+                    )
+                if mhc_manager is not None and isinstance(layer, HyperConnectionHybridLayer):
+                    layer_kwargs["mhc_recompute_manager"] = mhc_manager
+                if layer_inputs.input_ids is not None:
+                    inner = (
+                        layer.inner_layer
+                        if isinstance(layer, HyperConnectionHybridLayer)
+                        else layer
+                    )
+                    router = getattr(getattr(inner, "mlp", None), "router", None)
+                    if getattr(router, "is_hash_layer", False):
+                        layer_kwargs["input_ids"] = layer_inputs.input_ids
+                output = self.forward_adapter.run_layer(
+                    layer, hidden_states, forward_context, **layer_kwargs
+                )
             else:
                 layer_inputs = self._prepare_layer_inputs(
                     physical_idx, inputs, mhc_manager, is_shortcut=is_shortcut
@@ -707,6 +790,8 @@ class HybridStack(MegatronModule, LayerInterface):
             cp_layout_plan=aux_inputs.cp_layout.plan,
             padding_mask_by_layout=aux_inputs.cp_layout.padding_mask_by_layout,
             input_ids=aux_inputs.input_ids,
+            mhc_state=aux_inputs.mhc_state,
+            forward_context=aux_inputs.forward_context,
         )
         if isinstance(output, tuple):
             hidden_states, mhc_multistream = output
@@ -727,6 +812,8 @@ class HybridStack(MegatronModule, LayerInterface):
         packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None,
         cp_layout_plan: THDCPLayoutPlan | None = None,
         input_ids: Optional[Tensor] = None,
+        mhc_state: SinglePassMHCState | None = None,
+        forward_context: HybridStackForwardContext | None = None,
     ):
         """
         Forward function of the HybridStack class.
@@ -796,6 +883,13 @@ class HybridStack(MegatronModule, LayerInterface):
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
 
+        if forward_context is not None:
+            mhc_state = forward_context.mhc_state
+        if self.config.mhc_single_pass and mhc_state is None:
+            if not self.pre_process:
+                raise ValueError("Single-pass mHC requires the incoming stage's explicit mix state")
+            mhc_state = SinglePassMHCState()
+
         if self.config.enable_mhc_connections and self.pre_process and not self.is_mtp_layer:
             hidden_states = HyperConnectionModule.input_expand(
                 hidden_states, self.config.mhc_num_residual_streams
@@ -804,6 +898,15 @@ class HybridStack(MegatronModule, LayerInterface):
             hidden_states = expand_wide_residual_stream(
                 hidden_states, self.config.wide_residual.num_streams
             )
+
+        if self.forward_adapter is not None:
+            forward_context = self.forward_adapter.prepare_forward(
+                hidden_states,
+                packed_seq_params,
+                inference_context,
+                forward_context or HybridStackForwardContext(mhc_state=mhc_state),
+            )
+            mhc_state = forward_context.mhc_state
 
         if inference_context and inference_context.is_static_batching():
             # NOTE(bnorick): match BaseInferenceContext attributes for
@@ -868,9 +971,14 @@ class HybridStack(MegatronModule, LayerInterface):
             sequence_len_offset=sequence_len_offset,
             packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             recompute=RecomputeInputs(residual_stream_plan=residual_stream_plan),
+            mhc_state=mhc_state,
         )
         with outer_fp8_context:
-            if self.config.recompute_granularity == "full" and self.training:
+            if (
+                self.config.recompute_granularity == "full"
+                and self.training
+                and self.forward_adapter is None
+            ):
                 if inference_context is not None:
                     raise ValueError(
                         "Full activation recomputation does not support inference_context."
@@ -880,7 +988,11 @@ class HybridStack(MegatronModule, LayerInterface):
                 for index, manager in enumerate(mhc_layer_managers):
                     if manager is not None:
                         manager.is_last_layer_in_recompute_block = mhc_block_ends[index]
-                    hidden_states = self._apply_layer(index, hidden_states, inputs, manager)
+                    hidden_states = self._apply_layer(
+                        index, hidden_states, inputs, manager, forward_context=forward_context
+                    )
+                    if self.forward_adapter is not None and forward_context is not None:
+                        mhc_state = forward_context.mhc_state
                     self._finalize_mhc_recompute_layer(
                         manager, hidden_states, mhc_block_ends[index]
                     )
@@ -892,7 +1004,11 @@ class HybridStack(MegatronModule, LayerInterface):
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
             if (self.config.mtp_num_layers or 0) > 0:
                 mhc_multistream = hidden_states
-            if self.config.mhc_learned_output_contract:
+            if mhc_state is not None:
+                hidden_states = mhc_state.contract(
+                    hidden_states, self.config.mhc_num_residual_streams
+                )
+            elif self.config.mhc_learned_output_contract:
                 hidden_states = learned_output_contract(
                     hidden_states,
                     self.hc_head_fn,
@@ -928,6 +1044,8 @@ class HybridStack(MegatronModule, LayerInterface):
 
         if mhc_multistream is not None:
             return hidden_states, mhc_multistream
+        if self.forward_adapter is not None:
+            hidden_states = self.forward_adapter.finalize_forward(hidden_states, forward_context)
         return hidden_states
 
     def sharded_state_dict(

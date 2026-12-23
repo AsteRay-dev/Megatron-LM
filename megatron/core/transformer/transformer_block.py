@@ -24,10 +24,18 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
+from megatron.core.transformer.decoderlayer_act_offload import (
+    decoderlayer_act_offload_context,
+)
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
-from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.hyper_connection import (
+    HyperConnectionModule,
+    SinglePassMHCState,
+    build_mhc_recompute_layer_plan,
+    finalize_mhc_recompute_layer,
+)
 from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -278,6 +286,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         vp_stage: Optional[int] = None,
         name: str | None = None,
     ):
+        if config.mhc_single_pass and config.recompute_granularity == 'full':
+            raise ValueError("Single-pass full recompute requires the explicit HybridStack adapter")
         super().__init__(config=config)
 
         if pg_collection is None:
@@ -547,6 +557,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         dynamic_inference_decode_only: Optional[bool] = None,
+        mhc_state: SinglePassMHCState | None = None,
     ):
         """
         Perform the forward pass through the transformer block.
@@ -650,6 +661,14 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 inp=hidden_states, requires_grad=True, keep_graph=True
             )
 
+        shared_state_kwargs = {}
+        if self.config.mhc_single_pass and mhc_state is None:
+            if not self.pre_process:
+                raise ValueError("Single-pass mHC requires the incoming stage's explicit mix state")
+            mhc_state = SinglePassMHCState()
+        if mhc_state is not None:
+            shared_state_kwargs["mhc_state"] = mhc_state
+
         if self.config.sequence_parallel:
             rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
         else:
@@ -701,20 +720,28 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         with rng_context, outer_quantization_context:
             # Forward pass.
             if self.config.recompute_granularity == 'full' and self.training:
-                checkpointed_result = checkpointed_forward(
-                    self,
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=context,
-                    context_mask=context_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=attention_bias,
-                    packed_seq_params=packed_seq_params,
-                    use_inner_quantization_context=use_inner_quantization_context,
-                    padding_mask=padding_mask,
-                    extract_layer_indices=extract_layer_indices,
-                    layer_offset=layer_offset,
+                _dla_offload_cm = (
+                    decoderlayer_act_offload_context(
+                        self.config, hidden_states.shape, layer_offset
+                    )
+                    if getattr(self.config, "decoderlayer_act_offload", False)
+                    else nullcontext()
                 )
+                with _dla_offload_cm:
+                    checkpointed_result = checkpointed_forward(
+                        self,
+                        hidden_states=hidden_states,
+                        attention_mask=attention_mask,
+                        context=context,
+                        context_mask=context_mask,
+                        rotary_pos_emb=rotary_pos_emb,
+                        attention_bias=attention_bias,
+                        packed_seq_params=packed_seq_params,
+                        use_inner_quantization_context=use_inner_quantization_context,
+                        padding_mask=padding_mask,
+                        extract_layer_indices=extract_layer_indices,
+                        layer_offset=layer_offset,
+                    )
                 # Handle return value from _checkpointed_forward
                 if len(extract_layer_indices) > 0:
                     # (hidden_states, intermediate_hidden_states) tuple
@@ -764,6 +791,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=padding_mask,
                             **extra_layer_kwargs,
+                            **shared_state_kwargs,
                         )
                     observe_layer_residuals(layer, residual_accumulator, hidden_states)
                     if mhc_context is not None:
@@ -782,8 +810,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # Only contract if the final layer norm is in this stage
         if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
-            hidden_states = HyperConnectionModule.output_contract(
-                hidden_states, self.mhc_num_residual_streams
+            hidden_states = (
+                mhc_state.contract(hidden_states, self.mhc_num_residual_streams)
+                if mhc_state is not None
+                else HyperConnectionModule.output_contract(
+                    hidden_states, self.mhc_num_residual_streams
+                )
             )  # [s, b, n*C] -> [s, b, C]
 
         # Final layer norm.

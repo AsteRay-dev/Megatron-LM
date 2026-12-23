@@ -29,7 +29,11 @@ from megatron.core.datasets.data_schedule_utils import get_local_real_seqlen_sta
 from megatron.core.enums import ModelType
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.package_info import __version__ as mcore_version
-from megatron.core.parallel_state import get_context_parallel_group
+from megatron.core.parallel_state import (
+    get_context_parallel_group,
+    get_hybrid_data_context_parallel_groups,
+)
+from megatron.core.pipeline_parallel.pipeline_payload import PipelineDataIterator
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_rank_func,
@@ -106,6 +110,7 @@ def get_batch(
     cfg = get_run_config()
 
     if cfg.model.transformer.sequence_packing_scheduler is not None:
+        v41 = cfg.model.transformer.dsv4_version == "v4.1"
         if pg_collection is None:
             # Compatibility for direct entrypoint callers; Core receives explicit groups.
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
@@ -123,6 +128,8 @@ def get_batch(
                 vp_size=cfg.model.transformer.virtual_pipeline_model_parallel_size or 1,
             ),
             vp_stage=vp_stage,
+            cp_layout=cfg.model.transformer.linear_cp_layout if v41 else 'zigzag',
+            use_logical_qkv_seqlens=v41,
             dynamic_cp=cfg.model.transformer.dynamic_context_parallel,
             pg_collection=pg_collection,
             config=cfg.model.transformer,
@@ -270,14 +277,22 @@ def forward_step(
 
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
-        cp_batch = get_batch(
-            data_iterator,
-            vp_stage,
-            pg_collection=get_attr_wrapped_model(model, "pg_collection"),
-            required_cp_layouts=get_attr_wrapped_model(model, "cp_required_layouts"),
-            collect_seqlen_stats=vp_stage in (None, 0)
-            and get_attr_wrapped_model(model, "training"),
+        cp_batch = (
+            next(data_iterator)
+            if isinstance(data_iterator, PipelineDataIterator)
+            else get_batch(
+                data_iterator,
+                vp_stage,
+                pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+                required_cp_layouts=get_attr_wrapped_model(model, "cp_required_layouts"),
+                collect_seqlen_stats=vp_stage in (None, 0)
+                and get_attr_wrapped_model(model, "training"),
+            )
         )
+        if getattr(get_args(), 'dsv4_version', 'v4') == 'v4.1':
+            from megatron.training.datasets.v41_pipeline import normalize_v41_batch
+
+            cp_batch = normalize_v41_batch(cp_batch)
         batch = cp_batch.get_batch()
         attention_mask = batch.get("attention_mask")
         labels = batch.get("labels")
@@ -321,6 +336,22 @@ def forward_step(
             )
 
     return output_tensor, partial(loss_func, loss_mask, model=model)
+
+
+def _prepare_pipeline_inputs(iterator, model, num_microbatches, *, forward_only=False):
+    """Prepare typed V4.1 plans before the schedule posts receives."""
+    args = get_args()
+    if getattr(args, 'dsv4_version', 'v4') != 'v4.1':
+        return iterator
+    from megatron.training.datasets.v41_pipeline import prepare_v41_pipeline_inputs
+
+    return prepare_v41_pipeline_inputs(
+        iterator, model, num_microbatches, args=args, get_batch=get_batch,
+        forward_only=forward_only,
+    )
+
+
+forward_step.prepare_pipeline_inputs = _prepare_pipeline_inputs
 
 
 def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None):

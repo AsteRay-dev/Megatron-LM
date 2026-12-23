@@ -1946,6 +1946,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             attention_bias=aux_inputs.attention_bias,
             packed_seq_params=aux_inputs.packed_seq_params,
             sequence_len_offset=aux_inputs.sequence_len_offset,
+            **(
+                aux_inputs.cross_layer_state.attention_kwargs(self.layer_number)
+                if aux_inputs.cross_layer_state is not None
+                else {}
+            ),
         )
 
     def forward(

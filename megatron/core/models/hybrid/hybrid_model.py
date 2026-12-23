@@ -880,6 +880,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         padding_mask: Optional[Tensor] = None,
         compute_mtp_loss: bool = True,
         cp_batch: ContextParallelBatch | None = None,
+        forward_context=None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
     ) -> Any:
@@ -1032,6 +1033,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             padding_mask=padding_mask,
             cp_layout=cp_layout,
             input_ids=hash_input_ids,
+            forward_context=forward_context,
         )
         with backbone_context:
             hidden_states, decoder_outputs = self.decoder.forward_interface(
@@ -1070,6 +1072,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 input_ids=None,
                 cp_layout=replace(cp_layout, padding_mask_by_layout=None),
                 rotary=RotaryInputs(pos_emb=mtp_rotary_pos_emb),
+                forward_context=None,
             )
             mtp_hidden_states, layer_inputs, mtp_kwargs, mtp_loss_inputs = self.mtp.prepare_inputs(
                 hidden_states,
