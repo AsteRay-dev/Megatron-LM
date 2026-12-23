@@ -65,7 +65,8 @@ def _get_flat_packed_ranges(
         padded_end = int(cu_seqlens_padded[idx + 1].item())
         unpadded_len = int((cu_seqlens_unpadded[idx + 1] - cu_seqlens_unpadded[idx]).item())
         valid_end = min(padded_start + unpadded_len, padded_end)
-        ranges.append((padded_start, valid_end, padded_end))
+        if valid_end > padded_start:
+            ranges.append((padded_start, valid_end, padded_end))
     return ranges
 
 
@@ -267,6 +268,26 @@ def _build_llm_rope_positions(
     video_index: int,
 ) -> tuple[torch.Tensor, int, int]:
     """Build Qwen3-VL MRoPE positions for one logical sample."""
+    missing_modalities = [
+        tid
+        for tid, grid in ((image_token_id, image_grid_thw), (video_token_id, video_grid_thw))
+        if grid is None or grid.numel() == 0
+    ]
+    starts = torch.argwhere(sample_input_ids == vision_start_token_id).squeeze(1)
+    if starts.numel() > 0:
+        has_next = starts + 1 < sample_input_ids.numel()
+        # Any trailing vision_start at the very end of the sequence has no modality token after it.
+        stray = ~has_next
+        if missing_modalities and bool(has_next.any()):
+            nxt = sample_input_ids[starts[has_next] + 1]
+            hit = torch.zeros_like(nxt, dtype=torch.bool)
+            for tid in missing_modalities:
+                hit |= nxt == tid
+            stray[has_next] = hit
+        if bool(stray.any()):
+            sample_input_ids = sample_input_ids.clone()
+            sample_input_ids[starts[stray]] = 0
+
     vision_start_indices = torch.argwhere(sample_input_ids == vision_start_token_id).squeeze(1)
     vision_tokens = sample_input_ids[vision_start_indices + 1]
     image_nums = int((vision_tokens == image_token_id).sum().item())
@@ -346,6 +367,39 @@ def get_rope_index(
     packed_seq_params: Optional[PackedSeqParams] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Different from the original implementation, Qwen3VL use timestamps rather than absolute time position ids."""
+    if input_ids is not None and input_ids.is_cuda:
+        # Bulk-transfer once to CPU (including packed_seq_params cu_seqlens) to avoid per-seq GPU syncs.
+        import dataclasses
+
+        dev = input_ids.device
+        _cpu = lambda t: t.cpu() if (isinstance(t, torch.Tensor) and t.is_cuda) else t
+        cpu_packed = (
+            dataclasses.replace(
+                packed_seq_params,
+                cu_seqlens_q=_cpu(packed_seq_params.cu_seqlens_q),
+                cu_seqlens_kv=_cpu(packed_seq_params.cu_seqlens_kv),
+                cu_seqlens_q_padded=_cpu(packed_seq_params.cu_seqlens_q_padded),
+                cu_seqlens_kv_padded=_cpu(packed_seq_params.cu_seqlens_kv_padded),
+            )
+            if packed_seq_params is not None
+            else None
+        )
+        pos_ids, deltas = get_rope_index(
+            spatial_merge_size,
+            image_token_id,
+            video_token_id,
+            vision_start_token_id,
+            input_ids=input_ids.cpu(),
+            image_grid_thw=_cpu(image_grid_thw),
+            video_grid_thw=_cpu(video_grid_thw),
+            attention_mask=_cpu(attention_mask),
+            packed_seq_params=cpu_packed,
+        )
+        if pos_ids.device != dev:
+            pos_ids = pos_ids.to(dev, non_blocking=True)
+        if deltas is not None and deltas.device != dev:
+            deltas = deltas.to(dev, non_blocking=True)
+        return pos_ids, deltas
 
     # Since we use timestamps to separate videos, like <t1> <vision_start> <frame1> <vision_end> <t2> <vision_start> <frame2> <vision_end>, the video_grid_thw should also be split
     if video_grid_thw is not None:

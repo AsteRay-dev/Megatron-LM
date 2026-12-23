@@ -341,6 +341,19 @@ class Qwen3VLVisionModel(VisionModule):
         assert self.input_tensor is None
         assert inference_params is None
 
+        if (
+            torch.is_grad_enabled()
+            and not (hidden_states is not None and hidden_states.requires_grad)
+            and not any(p.requires_grad for p in self.parameters())
+        ):
+            with torch.no_grad():
+                return self.forward(
+                    hidden_states,
+                    grid_thw,
+                    inference_params=inference_params,
+                    extra_block_kwargs=extra_block_kwargs,
+                )
+
         is_empty = grid_thw.shape[0] == 0
         if is_empty:
             # Run a minimal 1-merged-token dummy image through the real forward path so DDP

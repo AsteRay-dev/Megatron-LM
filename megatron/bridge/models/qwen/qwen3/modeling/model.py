@@ -691,6 +691,44 @@ class Qwen3VLModel(MegatronModule):
             else None
         )
 
+        # Pre-slice packed CP inputs before embedding/reorganize_inputs so each CP rank
+        # only embeds its own local tokens (matching packed_input_pre_sharded behavior).
+        pre_sliced_loss_mask = False
+        if (
+            self.pre_process
+            and packed_cp_index is not None
+            and not (pixel_values is not None and pixel_values_videos is not None)
+        ):
+            full_len = input_ids.size(1)
+            if position_ids is None:
+                position_ids, _ = get_rope_index(
+                    self.config.spatial_merge_size,
+                    self.image_token_id,
+                    self.video_token_id,
+                    self.vision_start_token_id,
+                    input_ids=input_ids,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    attention_mask=None,
+                    packed_seq_params=packed_seq_params,
+                )
+            input_ids = _select_sequence(input_ids, packed_cp_index, seq_dim=1)
+            if position_ids is not None and position_ids.size(2) == full_len:
+                position_ids = _select_sequence(position_ids, packed_cp_index, seq_dim=2)
+            if labels is not None and labels.size(1) == full_len:
+                labels = _select_sequence(labels, packed_cp_index, seq_dim=1)
+            if loss_mask is not None and loss_mask.size(1) == full_len:
+                loss_mask = _select_sequence(loss_mask, packed_cp_index, seq_dim=1)
+                pre_sliced_loss_mask = True
+            if padding_mask is not None and padding_mask.size(1) == full_len:
+                padding_mask = _select_sequence(padding_mask, packed_cp_index, seq_dim=1)
+            if image_input_mask is not None and image_input_mask.size(1) == full_len:
+                image_input_mask = _select_sequence(image_input_mask, packed_cp_index, seq_dim=1)
+            if video_input_mask is not None and video_input_mask.size(1) == full_len:
+                video_input_mask = _select_sequence(video_input_mask, packed_cp_index, seq_dim=1)
+            packed_input_pre_sharded = True
+            packed_cp_index = None
+
         # input_ids to pass to the language model for MTP (Multi-Token Prediction).
         # MTP's _get_embeddings rolls input_ids to generate future-token embeddings,
         # so it must be a real tensor. Packed input IDs already use THD layout and
@@ -1027,7 +1065,7 @@ class Qwen3VLModel(MegatronModule):
         torch.cuda.nvtx.range_pop()
         torch.cuda.nvtx.range_push("Qwen3VLModel.forward.language_model")
 
-        return_sliced_loss_mask = False
+        return_sliced_loss_mask = pre_sliced_loss_mask
         if packed_seq_params is not None:
             if packed_cp_index is not None:
                 labels = _select_sequence(labels, packed_cp_index, seq_dim=1)
