@@ -470,6 +470,16 @@ class DSv4HybridAttention(Attention):
         )
         return output.unflatten(-1, (groups, -1))
 
+    def _post_o_group_proj(
+        self, attn_out: torch.Tensor, q_compressed: torch.Tensor
+    ) -> torch.Tensor:
+        """Hook between the grouped output projection and ``linear_proj``.
+
+        The default returns ``attn_out`` unchanged. Subclasses (e.g. ERNIE 5.5 H layers) can
+        override it to gate ``attn_out`` with a projection of ``q_compressed``.
+        """
+        return attn_out
+
     def forward(
         self,
         hidden_states,
@@ -751,6 +761,9 @@ class DSv4HybridAttention(Attention):
         )
         core_attn_out = self._apply_linear_o_group_proj(core_attn_out)
         core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
+        core_attn_out = self._post_o_group_proj(
+            core_attn_out, q_compressed.reshape(*core_attn_out.shape[:-1], q_compressed.size(-1))
+        )
 
         # =================
         # Output. [sq, b, h]
