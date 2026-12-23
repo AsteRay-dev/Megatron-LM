@@ -1,6 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 import os
 
 @dataclass(kw_only=True)
@@ -196,3 +196,12 @@ class DistributedInitConfig:
 
     disable_jit_fuser: bool = False
     """Disable the JIT fuser."""
+
+
+@dataclass
+class OptimizerConfigOverrideProviderContext:
+    """Context passed to ``optimizer_config_override_provider.build_config_overrides``."""
+
+    scheduler_config: Any
+    optimizer_config: Any
+    model: Any = None

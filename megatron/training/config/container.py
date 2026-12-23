@@ -306,6 +306,7 @@ class PretrainConfigContainer(ConfigContainerBase):
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     model: ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig
     optimizer: OptimizerConfig
+    optimizer_config_override_provider: Any = None
     scheduler: SchedulerConfig
     data: DataConfig = field(default_factory=DataConfig)
     """The dataset config, the loader settings and the dataset class. The GPT entry points build

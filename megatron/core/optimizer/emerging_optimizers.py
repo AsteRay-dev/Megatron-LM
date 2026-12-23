@@ -46,7 +46,13 @@ try:
 
     # It is necessary to import optimizers for the registry to work.
     # isort: split
-    from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
+    try:
+        from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
+    except ImportError:
+        try:
+            from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+        except ImportError:
+            SOAP = None
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
 
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
@@ -723,7 +729,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         else:
             tp_group = None
         partition_dim = None if self.tp_mode == "blockwise" else getattr(p, "partition_dim", None)
-        if partition_dim == -1:
+        if partition_dim == -1 or tp_group is None or get_pg_size(tp_group) <= 1:
             partition_dim = None
 
         # Look up the shapes only. `grad` is still this rank's row shard here, so the

@@ -201,8 +201,10 @@ def masked_next_token_loss(
             fatal=False,
         )
     num_tokens = loss_mask.sum().detach().clone().to(torch.int)
+    total_tokens = torch.tensor(loss_mask.numel(), dtype=torch.int64, device=loss_mask.device)
     report = torch.cat([loss.detach().clone().view(1), num_tokens.view(1)])
-    return loss, num_tokens, {"lm loss": report}
+    token_counts = torch.stack([num_tokens.to(torch.int64), total_tokens])
+    return loss, num_tokens, {"lm loss": report, "_step_token_counts": token_counts}
 
 
 def forward_step(

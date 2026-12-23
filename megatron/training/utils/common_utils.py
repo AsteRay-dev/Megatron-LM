@@ -4,6 +4,7 @@
 import os
 import sys
 import warnings
+
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime
@@ -430,6 +431,8 @@ def report_memory(name, process_group=None):
     string += f" | max allocated: {torch.cuda.max_memory_allocated() / mega_bytes:.2f}"
     string += f" | reserved: {torch.cuda.memory_reserved() / mega_bytes:.2f}"
     string += f" | max reserved: {torch.cuda.max_memory_reserved() / mega_bytes:.2f}"
+    alloc_retries = torch.cuda.memory_stats().get("num_alloc_retries", 0)
+    string += f" | alloc_retries: {alloc_retries}"
     if cfg.logger.log_device_memory_used:
         string += f" | total device memory used: {torch.cuda.device_memory_used() / mega_bytes:.2f}"
     is_dp_rank_0 = (

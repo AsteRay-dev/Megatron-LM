@@ -2765,7 +2765,19 @@ def setup_model_and_optimizer(
         optimizer, opt_param_scheduler = None, None
     else:
         optim_cfg = cfg.optimizer
-        optim_cfg_overrides = get_standard_config_overrides(optim_cfg)
+        override_provider = getattr(cfg, "optimizer_config_override_provider", None)
+        if override_provider is not None:
+            from megatron.training.config import OptimizerConfigOverrideProviderContext
+
+            optim_cfg_overrides = override_provider.build_config_overrides(
+                OptimizerConfigOverrideProviderContext(
+                    scheduler_config=cfg.scheduler,
+                    optimizer_config=optim_cfg,
+                    model=unwrapped_model,
+                )
+            )
+        else:
+            optim_cfg_overrides = get_standard_config_overrides(optim_cfg)
         optim_cfg.timers = timers
         if cfg.model.transformer.use_mup:
             model_config_source = (
@@ -3136,6 +3148,45 @@ def _get_samples_seen_in_iteration(losses_reduced, args, pg_collection):
     if samples_seen_value >= 0:
         return int(samples_seen_value)
     return get_num_microbatches() * cfg.train.micro_batch_size * cfg.get_batch_parallel_size()
+
+
+def _pop_step_token_counts(losses_reduced):
+    """Remove and sum per-microbatch (non_pad_tokens, total_tokens) metadata."""
+    counts = [
+        loss.pop("_step_token_counts")
+        for loss in losses_reduced
+        if "_step_token_counts" in loss
+    ]
+    if not counts:
+        return None
+    return torch.stack([c.detach().to(dtype=torch.int64).view(2) for c in counts]).sum(dim=0)
+
+
+def _sync_step_token_counts(losses_reduced, pg_collection, dp_cp_group):
+    """Reduce per-step token counts over DP*CP and broadcast across PP stages to train_state."""
+    local_counts = _pop_step_token_counts(losses_reduced)
+    is_last_stage = is_pp_last_stage(pg_collection.pp)
+    if is_last_stage and local_counts is not None:
+        token_counts = local_counts.to(dtype=torch.int64, device=torch.cuda.current_device())
+        torch.distributed.all_reduce(
+            token_counts, op=torch.distributed.ReduceOp.SUM, group=dp_cp_group
+        )
+    else:
+        token_counts = torch.tensor(
+            [-1, -1], dtype=torch.int64, device=torch.cuda.current_device()
+        )
+    if get_pg_size(pg_collection.pp) > 1:
+        torch.distributed.broadcast(
+            token_counts, src=get_pp_last_rank(pg_collection.pp), group=pg_collection.pp
+        )
+    if token_counts[0].item() >= 0:
+        try:
+            ts = get_train_state()
+        except AssertionError:
+            ts = None
+        if ts is not None:
+            ts.last_step_non_pad_tokens = int(token_counts[0].item())
+            ts.last_step_total_tokens = int(token_counts[1].item())
 
 
 def _get_optimizer_param_scheduler_increment(args, samples_seen_in_iteration):
@@ -3564,6 +3615,8 @@ def train_step(
     if cfg.train.empty_unused_memory_level >= 2:
         torch.cuda.empty_cache()
 
+    _sync_step_token_counts(losses_reduced, pg_collection, dp_cp_group)
+
     if is_last_stage and losses_reduced:
         # Average loss across microbatches.
         # Last stage may have no loss (e.g. MIMO encoder-grid ranks).
@@ -3674,6 +3727,14 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     """Return tracker slots and active CSA indexer modules for loss logging."""
     transformer_cfg = model_config.transformer
     tracker_layers = transformer_cfg.num_layers + (transformer_cfg.mtp_num_layers or 0)
+    custom_divisor = getattr(model_config, 'dsa_indexer_metric_num_layers', None)
+    if callable(custom_divisor):
+        if is_hybrid_model(model_config):
+            from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
+
+            parsed_pattern = parse_hybrid_pattern(model_config.hybrid_layer_pattern)
+            tracker_layers = transformer_cfg.num_layers + len(parsed_pattern.mtp_pattern or "")
+        return tracker_layers, custom_divisor()
     if getattr(get_args(), 'dsv4_version', 'v4') == 'v4.1':
         return tracker_layers, len(get_args().csa2_index_source_layers)
     if transformer_cfg.csa_compress_ratios is None:
@@ -3843,9 +3904,31 @@ def training_log(
         writer.add_scalar('batch-size vs samples', batch_size, train_state.consumed_train_samples)
         if wandb_writer:
             wandb_writer.log({'batch-size': batch_size}, iteration)
+        if train_state.consumed_non_pad_tokens > 0:
+            writer.add_scalar(
+                'consumed-non-pad-tokens', train_state.consumed_non_pad_tokens, iteration
+            )
+            if wandb_writer:
+                wandb_writer.log(
+                    {'consumed-non-pad-tokens': train_state.consumed_non_pad_tokens}, iteration
+                )
+        if train_state.consumed_total_tokens > 0:
+            writer.add_scalar(
+                'consumed-total-tokens', train_state.consumed_total_tokens, iteration
+            )
+            if wandb_writer:
+                wandb_writer.log(
+                    {'consumed-total-tokens': train_state.consumed_total_tokens}, iteration
+                )
         for key in loss_dict:
             writer.add_scalar(key, loss_dict[key], iteration)
             writer.add_scalar(key + ' vs samples', loss_dict[key], train_state.consumed_train_samples)
+            if train_state.consumed_total_tokens > 0:
+                writer.add_scalar(
+                    key + ' vs consumed-total-tokens',
+                    loss_dict[key],
+                    train_state.consumed_total_tokens,
+                )
             if wandb_writer:
                 wandb_writer.log({key: loss_dict[key]}, iteration)
         if cfg.logger.log_loss_scale_to_tensorboard:
@@ -3887,6 +3970,7 @@ def training_log(
                 "mem-max-allocated-bytes", mem_stats["allocated_bytes.all.peak"], iteration
             )
             writer.add_scalar("mem-allocated-count", mem_stats["allocation.all.current"], iteration)
+            writer.add_scalar("mem-alloc-retries", mem_stats.get("num_alloc_retries", 0), iteration)
         model_config = get_model_config(model[0]) if model else getattr(cfg.model, 'transformer', None)
         if model_config is not None and model_config.log_max_attention_logit:
             writer.add_scalar('max_attention_logit', max_attention_logit, iteration)
@@ -3902,7 +3986,7 @@ def training_log(
     elif cfg.model.transformer.num_moe_experts is not None:
         track_names = _moe_loss_metric_names(cfg.model.transformer)
 
-        if is_hybrid_model(cfg.model):
+        if is_hybrid_model(cfg.model) and "E" in (cfg.model.hybrid_layer_pattern or ""):
             from megatron.core.models.hybrid.hybrid_layer_allocation import (
                 Symbols,
                 parse_hybrid_pattern,
@@ -4046,10 +4130,28 @@ def training_log(
             )
         else:
             log_string += ' consumed samples: {:12d} |'.format(train_state.consumed_train_samples)
+        if train_state.consumed_non_pad_tokens > 0:
+            log_string += ' consumed loss tokens: {:12d} |'.format(
+                train_state.consumed_non_pad_tokens
+            )
+        if train_state.consumed_total_tokens > 0:
+            log_string += ' consumed total tokens: {:12d} |'.format(
+                train_state.consumed_total_tokens
+            )
         if train_state.skipped_train_samples > 0:
             log_string += ' skipped samples: {:12d} |'.format(train_state.skipped_train_samples)
         log_string += ' elapsed time per iteration (ms): {:.1f} |'.format(
             elapsed_time_per_iteration * 1000.0
+        )
+        tokens_in_batch = (
+            train_state.last_step_total_tokens
+            if train_state.last_step_total_tokens > 0
+            else (batch_size * sequence_length if sequence_length else 0)
+        )
+        tokens_per_sec_per_gpu = (
+            tokens_in_batch / elapsed_time_per_iteration / llm_world_size
+            if tokens_in_batch > 0 and elapsed_time_per_iteration > 0
+            else None
         )
         if log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
@@ -4058,6 +4160,24 @@ def training_log(
                     writer.add_scalar('throughput', throughput, iteration)
                 if wandb_writer:
                     wandb_writer.log({'throughput': throughput}, iteration)
+            if cfg.logger.log_throughput_to_tensorboard:
+                if writer:
+                    writer.add_scalar('throughput/tflops/device', throughput, iteration)
+                    writer.add_scalar('throughput/tflops', throughput * llm_world_size, iteration)
+                if wandb_writer:
+                    wandb_writer.log({'throughput/tflops/device': throughput}, iteration)
+                    wandb_writer.log({'throughput/tflops': throughput * llm_world_size}, iteration)
+        if tokens_per_sec_per_gpu is not None:
+            log_string += f' tokens/sec per GPU: {tokens_per_sec_per_gpu:.1f} |'
+            if cfg.logger.log_throughput_to_tensorboard:
+                if writer:
+                    writer.add_scalar(
+                        'throughput/tokens_per_sec_per_gpu', tokens_per_sec_per_gpu, iteration
+                    )
+                if wandb_writer:
+                    wandb_writer.log(
+                        {'throughput/tokens_per_sec_per_gpu': tokens_per_sec_per_gpu}, iteration
+                    )
         if cfg.logger.log_energy:
             energy = (energy_monitor.lap() / total_iterations) / safe_get_world_size()
             power = energy / elapsed_time_per_iteration
@@ -5266,6 +5386,8 @@ def train(
         # The data hook may replace the iterator each iteration; the dataloader path keeps it.
         train_data_iterator = next_train_iterator(iteration, train_data_iterator)
 
+        train_state.last_step_non_pad_tokens = 0
+        train_state.last_step_total_tokens = 0
         if run_train_loop_without_updates:
             # Rollout-only: the data hook collected this iteration's rollouts; no optimizer step.
             loss_dict = {}
@@ -5425,6 +5547,8 @@ def train(
 
         # Update consumed samples (always means sequences now)
         train_state.consumed_train_samples += iteration_sequences
+        train_state.consumed_non_pad_tokens += train_state.last_step_non_pad_tokens
+        train_state.consumed_total_tokens += train_state.last_step_total_tokens
 
         # Use iteration_sequences as batch_size for floating point operations
         batch_size = iteration_sequences

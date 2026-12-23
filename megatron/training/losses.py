@@ -26,7 +26,11 @@ def language_model_loss(
     loss_mask = loss_mask.view(-1).float()
     loss = torch.sum(losses * loss_mask)
     num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-    report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+    total_tokens = torch.tensor(loss_mask.numel(), dtype=torch.int64, device=loss_mask.device)
+    report = {
+        'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)]),
+        '_step_token_counts': torch.stack([num_tokens.to(torch.int64), total_tokens]),
+    }
 
     return loss, num_tokens, report
 

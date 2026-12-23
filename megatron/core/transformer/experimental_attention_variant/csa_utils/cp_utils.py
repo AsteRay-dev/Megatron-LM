@@ -172,6 +172,48 @@ class _LeftBoundaryExchange(torch.autograd.Function):
         return grad_input, None, None
 
 
+_REVERSE_P2P_WARMED_GROUP_IDS: set[int] = set()
+
+
+def _maybe_warm_reverse_boundary_p2p(
+    cp_group: torch.distributed.ProcessGroup,
+    d_window: int,
+    hidden_width: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Warm reverse CP p2p ring once per cp_group before first exchange to avoid NCCL backward deadlock (#2407)."""
+    if cp_group is None or cp_group.size() <= 1:
+        return
+    group_key = id(cp_group)
+    if group_key in _REVERSE_P2P_WARMED_GROUP_IDS:
+        return
+    _REVERSE_P2P_WARMED_GROUP_IDS.add(group_key)
+    send_buf = torch.zeros((d_window, hidden_width), dtype=dtype, device=device)
+    recv_buf = torch.zeros((d_window, hidden_width), dtype=dtype, device=device)
+    ops = []
+    if cp_group.rank() > 0:
+        ops.append(
+            dist.P2POp(
+                dist.isend,
+                send_buf,
+                dist.get_global_rank(cp_group, cp_group.rank() - 1),
+                cp_group,
+            )
+        )
+    if cp_group.rank() + 1 < cp_group.size():
+        ops.append(
+            dist.P2POp(
+                dist.irecv,
+                recv_buf,
+                dist.get_global_rank(cp_group, cp_group.rank() + 1),
+                cp_group,
+            )
+        )
+    for req in dist.batch_isend_irecv(ops) if ops else []:
+        req.wait()
+
+
 def exchange_cp_boundary_hidden(
     hidden_states: torch.Tensor,
     compress_ratio: int,
@@ -181,6 +223,9 @@ def exchange_cp_boundary_hidden(
     """Exchange hidden-state rows immediately left of this rank's token block."""
     d_comp = 8 if compress_ratio == 4 else compress_ratio if compress_ratio > 1 else 0
     d_window = max(int(csa_window_size), d_comp)
+    _maybe_warm_reverse_boundary_p2p(
+        cp_group, d_window, hidden_states[0].numel(), hidden_states.dtype, hidden_states.device
+    )
     hidden_flat = hidden_states.view(hidden_states.shape[0], -1)
     boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group)
     return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))

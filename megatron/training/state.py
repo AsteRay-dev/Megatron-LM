@@ -20,6 +20,10 @@ class TrainState(Stateful):
     consumed_train_samples: int = 0
     skipped_train_samples: int = 0
     consumed_valid_samples: int = 0
+    consumed_non_pad_tokens: int = 0
+    consumed_total_tokens: int = 0
+    last_step_non_pad_tokens: int = 0
+    last_step_total_tokens: int = 0
     # NaN records that some training steps have no FLOP estimate. Preserve it on
     # resume rather than presenting a partial total as the full run's compute.
     num_floating_point_operations_so_far: float = 0.0
@@ -54,6 +58,8 @@ class TrainState(Stateful):
             "consumed_train_samples": torch.tensor(self.consumed_train_samples, dtype=torch.int64),
             "skipped_train_samples": torch.tensor(self.skipped_train_samples, dtype=torch.int64),
             "consumed_valid_samples": torch.tensor(self.consumed_valid_samples, dtype=torch.int64),
+            "consumed_non_pad_tokens": torch.tensor(self.consumed_non_pad_tokens, dtype=torch.int64),
+            "consumed_total_tokens": torch.tensor(self.consumed_total_tokens, dtype=torch.int64),
             # float64 because the accumulated FLOP count can exceed the int64 max (2**63 - 1).
             "floating_point_operations_so_far": torch.tensor(
                 self.num_floating_point_operations_so_far, dtype=torch.float64
@@ -71,6 +77,12 @@ class TrainState(Stateful):
         self.consumed_train_samples = state_dict["consumed_train_samples"].item()
         self.skipped_train_samples = state_dict["skipped_train_samples"].item()
         self.consumed_valid_samples = state_dict["consumed_valid_samples"].item()
+        self.consumed_non_pad_tokens = state_dict.get(
+            "consumed_non_pad_tokens", torch.tensor(0, dtype=torch.int64)
+        ).item()
+        self.consumed_total_tokens = state_dict.get(
+            "consumed_total_tokens", torch.tensor(0, dtype=torch.int64)
+        ).item()
         self.num_floating_point_operations_so_far = float(
             state_dict["floating_point_operations_so_far"].item()
         )

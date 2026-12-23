@@ -5,7 +5,12 @@ All capacities come from input shapes. Real lengths remain device tensors; no
 sequence-length dependent host synchronization is needed in the forward path.
 """
 
+import os
 import torch
+
+# Dynamic packing changes cu_seqlens segment counts every step and hits torch.compile(fullgraph=True)
+# recompile_limit on real data; default to eager unless MEGATRON_CSA_PACKED_COMPILE=1 is requested.
+_USE_COMPILED_PACKED_LAYOUT = os.environ.get("MEGATRON_CSA_PACKED_COMPILE", "0") == "1"
 
 
 def _prefix(lengths):
@@ -77,7 +82,11 @@ def _compact_compressor_input(hidden, boundary, cu, global_start, ratio, halo, c
     return gathered, group_ids, positions, comp_cu, row_map
 
 
-_compiled_compactor = torch.compile(_compact_compressor_input, fullgraph=True)
+_compiled_compactor = (
+    torch.compile(_compact_compressor_input, fullgraph=True)
+    if _USE_COMPILED_PACKED_LAYOUT
+    else _compact_compressor_input
+)
 
 
 def compact_compressor_input(hidden, boundary, cu, global_start, ratio, halo, capacity, cp_size):
@@ -147,7 +156,11 @@ def _build_attention_indices(
     return indices, lengths, physical if for_indexer_loss else None, padding_mask
 
 
-_compiled_attention_indices = torch.compile(_build_attention_indices, fullgraph=True)
+_compiled_attention_indices = (
+    torch.compile(_build_attention_indices, fullgraph=True)
+    if _USE_COMPILED_PACKED_LAYOUT
+    else _build_attention_indices
+)
 
 
 def build_attention_indices(
@@ -243,7 +256,11 @@ def _sanitize_topk(
     return sanitized_indices, (sanitized_indices >= 0).sum(dim=-1).int()
 
 
-_compiled_sanitize_topk = torch.compile(_sanitize_topk, fullgraph=True)
+_compiled_sanitize_topk = (
+    torch.compile(_sanitize_topk, fullgraph=True)
+    if _USE_COMPILED_PACKED_LAYOUT
+    else _sanitize_topk
+)
 
 
 def sanitize_topk(candidate_indices, scores, seq_lens, output_width=None):

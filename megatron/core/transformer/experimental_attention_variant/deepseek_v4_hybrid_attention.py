@@ -790,7 +790,7 @@ def dsv4_attention_flops(
     batch aggregates do not retain individual document lengths. At CP=1 without a
     packing scheduler, the indexer backward estimate assumes SBHD. Includes FMA x2.
     """
-    if compress_ratio not in (0, 4, 128):
+    if compress_ratio not in (0, 1, 2, 4, 128):
         raise ValueError(f"Unsupported CSA compression ratio: {compress_ratio}")
     if total_real_tokens_in_batch == 0:
         return 0
@@ -815,19 +815,22 @@ def dsv4_attention_flops(
     if compress_ratio == 128:
         token_term += hidden * head_dim * 2
         core_term += heads * head_dim / 128
-    elif compress_ratio == 4:
-        # Ratio-4 compression overlaps two windows.
-        token_term += hidden * (2 * head_dim) * 2
+    elif compress_ratio in (1, 2, 4):
+        # Ratio-4 overlaps two windows; ratio-2 projects per compressed key; ratio-1 has no compressor.
+        kv_proj_mult = 2 if compress_ratio == 4 else (1 if compress_ratio == 2 else 0)
+        if kv_proj_mult > 0:
+            token_term += hidden * (kv_proj_mult * head_dim) * 2
         if config.csa_dense_mode:
-            core_term += heads * head_dim / 4
+            core_term += heads * head_dim / compress_ratio
         else:
             indexer_heads = config.dsa_indexer_n_heads
             indexer_dim = config.dsa_indexer_head_dim
-            topk = min(config.dsa_indexer_topk, sequence_length // 4)
-            average_compressed_keys = topk * (1 - topk * 4 / (2 * sequence_length))
+            topk = min(config.dsa_indexer_topk, sequence_length // compress_ratio)
+            average_compressed_keys = topk * (1 - topk * compress_ratio / (2 * sequence_length))
             token_term += heads * average_compressed_keys * head_dim * 2
+            indexer_kv_mult = 2 if compress_ratio == 4 else 1
             token_term += (
-                hidden * (2 * indexer_dim) * 2
+                hidden * (indexer_kv_mult * indexer_dim) * 2
                 + q_rank * indexer_heads * indexer_dim
                 + hidden * indexer_heads
             )

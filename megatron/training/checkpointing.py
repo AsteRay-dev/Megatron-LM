@@ -138,6 +138,7 @@ else:
 
 _CHECKPOINT_VERSION = None
 _LOADED_ITERATION = None
+_CHECKPOINT_CLEANUP_LOCK = threading.Lock()
 
 logger = getLogger(__name__)
 _NON_PERSISTENT_CKPT_SUBDIR = 'non_persistent'
@@ -1580,6 +1581,24 @@ def save_checkpoint(
                 finalize_fns=logits_finalize_fns,
             )
 
+        if (
+            checkpoint.most_recent_k is not None
+            and checkpoint.most_recent_k > -1
+            and ckpt_type != CheckpointType.LOCAL
+            and not non_persistent_ckpt
+            and async_save_request is not None
+        ):
+
+            def cleanup_old_checkpoints_finalize_fn():
+                cleanup_old_non_persistent_checkpoint(
+                    save_dir,
+                    leave_ckpt_num=checkpoint.most_recent_k,
+                    do_async=True,
+                    max_iteration=iteration,
+                )
+
+            async_save_request.add_finalize_fn(cleanup_old_checkpoints_finalize_fn)
+
         if on_saved is not None and async_save_request is not None:
             async_save_request.add_finalize_fn(on_saved)
         if async_save_request is not None:
@@ -1602,6 +1621,19 @@ def save_checkpoint(
 
         if on_saved is not None:
             on_saved()
+
+        if (
+            checkpoint.most_recent_k is not None
+            and checkpoint.most_recent_k > -1
+            and ckpt_type != CheckpointType.LOCAL
+            and not non_persistent_ckpt
+        ):
+            cleanup_old_non_persistent_checkpoint(
+                save_dir,
+                leave_ckpt_num=checkpoint.most_recent_k,
+                do_async=False,
+                max_iteration=iteration,
+            )
 
 
 def save_tokenizer_assets(
@@ -1793,28 +1825,52 @@ def _async_delete_checkpoint_impl(
         pass
 
 
-def cleanup_old_non_persistent_checkpoint(save_dir, leave_ckpt_num=1, do_async=False):
+def cleanup_old_non_persistent_checkpoint(
+    save_dir, leave_ckpt_num=1, do_async=False, max_iteration=None
+):
+    iter_prefix = 'iter_'
     if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
         return
-    save_dir = Path(save_dir)
 
-    iter_prefix = 'iter_'
-    iter_ckpts = save_dir.rglob(f'{iter_prefix}*')
-    sorted_iter_ckpts = sorted(
-        iter_ckpts, key=lambda ckpt_name: int(ckpt_name.name[len(iter_prefix) :])
-    )
+    if MultiStorageClientFeature.is_enabled():
+        msc = MultiStorageClientFeature.import_package()
+        remove = lambda ckpt: msc.delete(str(ckpt), recursive=True)
+    else:
+        remove = lambda ckpt: shutil.rmtree(ckpt)
+
+    def _parse_iter(p) -> int | None:
+        suffix = p.name[len(iter_prefix) :]
+        return int(suffix) if suffix.isdigit() else None
+
+    iter_ckpts = []
+    for p in maybe_msc.Path(save_dir).glob(f'{iter_prefix}*'):
+        it = _parse_iter(p)
+        if it is None:
+            continue
+        if max_iteration is not None and it > max_iteration:
+            continue
+        iter_ckpts.append((it, p))
+    iter_ckpts.sort(key=lambda item: item[0])
+    sorted_iter_ckpts = [p for _, p in iter_ckpts]
     if not sorted_iter_ckpts:
         return
-    rm_iter_ckpts = sorted_iter_ckpts[:-leave_ckpt_num]
+    rm_iter_ckpts = (
+        sorted_iter_ckpts if leave_ckpt_num == 0 else sorted_iter_ckpts[:-leave_ckpt_num]
+    )
+    kept_iter_ckpts = [] if leave_ckpt_num == 0 else sorted_iter_ckpts[-leave_ckpt_num:]
     print_rank_0(f'Non-persistent checkpoints scheduled for removal: {rm_iter_ckpts}')
-    print_rank_0(f'Non-persistent checkpoints to be kept: {sorted_iter_ckpts[-leave_ckpt_num:]}')
+    print_rank_0(f'Non-persistent checkpoints to be kept: {kept_iter_ckpts}')
 
     def remove_iter_ckpts(_iter_ckpts):
-        for ckpt in _iter_ckpts:
-            shutil.rmtree(ckpt)
+        with _CHECKPOINT_CLEANUP_LOCK:
+            for ckpt in _iter_ckpts:
+                try:
+                    remove(ckpt)
+                except Exception as e:
+                    logger.warning(f'Failed to remove old checkpoint {ckpt}: {e}', exc_info=True)
 
     if do_async:
-        threading.Thread(target=remove_iter_ckpts, args=(rm_iter_ckpts,)).start()
+        threading.Thread(target=remove_iter_ckpts, args=(rm_iter_ckpts,), daemon=True).start()
     else:
         remove_iter_ckpts(rm_iter_ckpts)
 
@@ -1914,9 +1970,12 @@ def maybe_save_dataloader_state(
     if train_dataloader_state_dict is None:
         return
 
-    dataloader_save_dict = {}
-    dataloader_save_dict['dataloader_state_dict'] = train_dataloader_state_dict
-    torch.save(dataloader_save_dict, data_state_save_path)
+    dataloader_save_dict = {'dataloader_state_dict': train_dataloader_state_dict}
+    maybe_msc.torch.save(dataloader_save_dict, data_state_save_path)
+    global_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    logger.info(
+        f'[RANK{global_rank}] [DP_RANK{dp_rank}] Saved dataloader state to: {data_state_save_path}'
+    )
 
 
 def _dataloader_state_file_name(dataloader_path, iteration, pp_group, state_file_rank):
@@ -1985,7 +2044,7 @@ def maybe_load_dataloader_state(
         dataloader_load_path, iteration, pp_group, state_file_rank
     )
 
-    if not os.path.exists(state_path):
+    if not maybe_msc.os.path.exists(state_path):
         message = f'Dataloader state {state_path} does not exist'
         if strict:
             raise FileNotFoundError(f'{message}; refusing to resume without dataloader state.')
@@ -1994,7 +2053,7 @@ def maybe_load_dataloader_state(
         return
 
     try:
-        state = torch.load(state_path, map_location='cpu', weights_only=False)
+        state = maybe_msc.torch.load(state_path, map_location='cpu', weights_only=False)
         iterable.restore_state(state['dataloader_state_dict'])
     except Exception as e:
         if strict:
@@ -3128,6 +3187,66 @@ def _forget_modelopt_checkpoint_layout_after(load):
     return load_then_forget
 
 
+def _param_group_lr_bounds(optimizer):
+    """Snapshot per-param-group (max_lr, min_lr) bounds before optimizer state_dict restore."""
+    if optimizer is None or getattr(optimizer, "is_stub_optimizer", False):
+        return None
+    return [(group.get("max_lr"), group.get("min_lr")) for group in optimizer.param_groups]
+
+
+def _restore_scheduler_runtime_overrides(
+    cfg,
+    current_train_state,
+    optimizer,
+    opt_param_scheduler,
+    *,
+    built_lr_bounds=None,
+) -> None:
+    """Re-apply runtime per-group max_lr/min_lr bounds when override_opt_param_scheduler is set."""
+    if (
+        optimizer is None
+        or getattr(optimizer, "is_stub_optimizer", False)
+        or opt_param_scheduler is None
+    ):
+        print_rank_0(
+            " > WARNING: --override-opt-param-scheduler is set, but optimizer or "
+            "opt_param_scheduler is not available; skipping override of scheduler "
+            "and optimizer param_group max_lr/min_lr."
+        )
+        return
+
+    for idx, param_group in enumerate(optimizer.param_groups):
+        if param_group.get("is_decoupled_lr", False):
+            max_lr = getattr(cfg.optimizer, "decoupled_lr", None)
+            min_lr = getattr(cfg.optimizer, "decoupled_min_lr", None)
+        elif (
+            not param_group.get("default_config", True)
+            and built_lr_bounds is not None
+            and idx < len(built_lr_bounds)
+        ):
+            max_lr, min_lr = built_lr_bounds[idx]
+        else:
+            max_lr = cfg.optimizer.lr
+            min_lr = cfg.optimizer.min_lr
+        if max_lr is not None:
+            param_group["max_lr"] = max_lr
+        if min_lr is not None:
+            param_group["min_lr"] = min_lr
+
+    if opt_param_scheduler.num_steps != current_train_state.consumed_train_samples:
+        print_rank_0(
+            f" > WARNING: scheduler num_steps ({opt_param_scheduler.num_steps}) "
+            f"differs from consumed_train_samples ({current_train_state.consumed_train_samples}). "
+            f"Resetting scheduler num_steps to match consumed_train_samples."
+        )
+        opt_param_scheduler.num_steps = current_train_state.consumed_train_samples
+    opt_param_scheduler.step(increment=0)
+    print_rank_0(
+        " > restored optimizer param_group max_lr/min_lr from runtime config "
+        "because --override-opt-param-scheduler is set"
+    )
+
+
 @_forget_modelopt_checkpoint_layout_after
 def load_checkpoint(
     ddp_model,
@@ -3998,6 +4117,7 @@ def load_checkpoint(
         and (not finetune or gpt_compat_load_optim)
         and load_optim
     ):
+        built_lr_bounds = _param_group_lr_bounds(optimizer)
         try:
             # Load state dict.
             if (
@@ -4042,42 +4162,13 @@ def load_checkpoint(
             # If scheduler override is requested, re-apply runtime lr bounds from
             # args so scheduler math does not stay pinned to checkpoint lr settings.
             if getattr(cfg.scheduler, "override_opt_param_scheduler", False):
-                if (
-                    optimizer is None
-                    or getattr(optimizer, "is_stub_optimizer", False)
-                    or opt_param_scheduler is None
-                ):
-                    print_rank_0(
-                        " > WARNING: --override-opt-param-scheduler is set, but optimizer or "
-                        "opt_param_scheduler is not available; skipping override of scheduler "
-                        "and optimizer param_group max_lr/min_lr."
-                    )
-                else:
-                    for param_group in optimizer.param_groups:
-                        if param_group.get("is_decoupled_lr", False):
-                            max_lr = getattr(cfg.optimizer, "decoupled_lr", None)
-                            min_lr = getattr(cfg.optimizer, "decoupled_min_lr", None)
-                        else:
-                            max_lr = cfg.optimizer.lr
-                            min_lr = cfg.optimizer.min_lr
-                        if max_lr is not None:
-                            param_group["max_lr"] = max_lr
-                        if min_lr is not None:
-                            param_group["min_lr"] = min_lr
-                    # Synchronize scheduler num_steps with consumed_train_samples
-                    # to ensure lr calculation is based on current training progress
-                    if opt_param_scheduler.num_steps != current_train_state.consumed_train_samples:
-                        print_rank_0(
-                            f" > WARNING: scheduler num_steps ({opt_param_scheduler.num_steps}) "
-                            f"differs from consumed_train_samples ({current_train_state.consumed_train_samples}). "
-                            f"Resetting scheduler num_steps to match consumed_train_samples."
-                        )
-                        opt_param_scheduler.num_steps = current_train_state.consumed_train_samples
-                    opt_param_scheduler.step(increment=0)
-                    print_rank_0(
-                        " > restored optimizer param_group max_lr/min_lr from runtime config "
-                        "because --override-opt-param-scheduler is set"
-                    )
+                _restore_scheduler_runtime_overrides(
+                    cfg,
+                    current_train_state,
+                    optimizer,
+                    opt_param_scheduler,
+                    built_lr_bounds=built_lr_bounds,
+                )
         except KeyError as e:
             print_rank_0(
                 'Unable to load optimizer from checkpoint {}. '
